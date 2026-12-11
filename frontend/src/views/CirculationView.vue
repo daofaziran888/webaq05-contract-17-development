@@ -60,7 +60,9 @@
       </label>
       <p v-else>还没有签发件。</p>
       <article v-if="delivery" aria-label="交付件">
-        <p>{{ delivery.copy.reference }} · {{ delivery.copy.counterparty }}</p>
+        <p>{{ delivery.copy.reference }} · {{ delivery.copy.counterparty }}
+          <span v-if="delivery.recovery" class="recovery-badge">冷档恢复 {{ delivery.recovery.archiveId }}</span>
+        </p>
         <ContractSections :sections="delivery.copy.sections" />
         <p v-if="delivery.acknowledgedAt">已登记收件回执<span v-if="delivery.receipt">（文件已核对）</span></p>
         <p v-if="delivery.archivedAt">已归档</p>
@@ -122,7 +124,7 @@ import {
 } from '@/domain/material-circulation'
 import type { Docket, ReturnedEdit } from '@/domain/material-circulation'
 
-const docket = ref<Docket>({ reviews: [], deliveries: [], replies: [], dispatches: [] })
+const docket = ref<Docket>({ reviews: [], deliveries: [], replies: [], dispatches: [], recoveries: [] })
 const route = useRoute()
 const input = ref('')
 const message = ref('')
@@ -302,5 +304,6 @@ function markArchived() {
 .desk-columns section { padding: .7rem; background: #f6f8fa; border-radius: .3rem; }
 .desk-columns h4 { margin: 0; }
 .desk-feedback { padding: .7rem; background: #eef4fc; }
+.recovery-badge { margin-inline-start: .5rem; padding: .1rem .5rem; border-radius: 999px; background: #dcf3e6; font-size: .82rem; }
 .reply-list { padding-inline-start: 1.5rem; }
 </style>

@@ -22,7 +22,14 @@ export type Copy = {
   issuedAt: string
 }
 export type Receipt = { reference: string; copyDigest: string; acknowledgedAt: string }
-export type Delivery = { copy: Copy; acknowledgedAt: string | null; archivedAt: string | null; receipt?: Receipt }
+export type Delivery = {
+  copy: Copy
+  acknowledgedAt: string | null
+  archivedAt: string | null
+  receipt?: Receipt
+  recovery?: RecoveryMark
+}
+export type RecoveryMark = { requestId: string; archiveId: string; restoredAt: string }
 export type ReturnedEdit = { reference: string; copyDigest: string; sectionId: string; replacement: string }
 export type ReplyRecord = { edit: ReturnedEdit; nextReference: string | null }
 export type Dispatch = {
@@ -31,7 +38,53 @@ export type Dispatch = {
   references: string[]
   createdAt: string
 }
-export type Docket = { reviews: Review[]; deliveries: Delivery[]; replies: ReplyRecord[]; dispatches: Dispatch[] }
+export type RecoveryItemState = '待补证' | '待核对' | '不匹配' | '已恢复'
+export type RecoveryAttempt = {
+  reference: string
+  copyDigest: string
+  acknowledgedAt: string
+  matched: boolean
+  decidedAt: string
+  archivist: string
+}
+export type RecoveryItem = {
+  reference: string
+  copy: Copy
+  candidate: boolean
+  state: RecoveryItemState
+  receivedAt: string | null
+  restoredAt: string | null
+  archivedAt: string | null
+  archiveId: string | null
+  attempts: RecoveryAttempt[]
+}
+export type RecoveryRequest = {
+  id: string
+  documentId: string
+  counterparty: string
+  createdAt: string
+  items: RecoveryItem[]
+}
+export type RecoveryBundleEntry = { copy: Copy; candidate: boolean }
+export type RecoveryBundle = {
+  id: string
+  documentId: string
+  counterparty: string
+  entries: RecoveryBundleEntry[]
+}
+export type RecoveryDecision = {
+  reference: string
+  copyDigest: string
+  acknowledgedAt: string
+  matched: boolean
+}
+export type Docket = {
+  reviews: Review[]
+  deliveries: Delivery[]
+  replies: ReplyRecord[]
+  dispatches: Dispatch[]
+  recoveries: RecoveryRequest[]
+}
 
 export const samplePacket: Packet = {
   documentId: 'HT-041', revision: 'R1', counterparty: '北岭设备合作方',
@@ -107,9 +160,14 @@ export function counterpartySections(packet: Packet): Section[] {
 
 export function loadDocket(storage: Storage): Docket {
   const saved = storage.getItem(storageKey)
-  if (!saved) return { reviews: [], deliveries: [], replies: [], dispatches: [] }
+  if (!saved) return { reviews: [], deliveries: [], replies: [], dispatches: [], recoveries: [] }
   const docket = JSON.parse(saved) as Docket
-  return { ...docket, replies: docket.replies ?? [], dispatches: docket.dispatches ?? [] }
+  return {
+    ...docket,
+    replies: docket.replies ?? [],
+    dispatches: docket.dispatches ?? [],
+    recoveries: docket.recoveries ?? [],
+  }
 }
 
 export function updateDocket(storage: Storage, change: (current: Docket) => void): Docket {
@@ -184,8 +242,12 @@ export function readCopy(input: string): Copy {
   return { reference, documentId, revision, counterparty, sections, issuedAt: timestamp(raw.issuedAt) }
 }
 
-export async function makeReceipt(copy: Copy): Promise<Receipt> {
-  return { reference: copy.reference, copyDigest: await copyDigest(copy), acknowledgedAt: new Date().toISOString() }
+export async function makeReceipt(copy: Copy, acknowledgedAt?: string): Promise<Receipt> {
+  return {
+    reference: copy.reference,
+    copyDigest: await copyDigest(copy),
+    acknowledgedAt: acknowledgedAt ? timestamp(acknowledgedAt) : new Date().toISOString(),
+  }
 }
 
 export async function verifyReceipt(input: string, copy: Copy): Promise<Receipt> {
@@ -202,6 +264,8 @@ async function copyDigest(copy: Copy): Promise<string> {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(stable)))
   return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('')
 }
+
+export { copyDigest as copyDigestForTest }
 
 export function recordReceipt(docket: Docket, receipt: Receipt) {
   const delivery = findDelivery(docket, receipt.reference)
@@ -293,7 +357,7 @@ export function readDispatchFile(input: string): DispatchFile {
   return { batch, recipient, copies }
 }
 
-export function downloadJson(value: Copy | Receipt | ReturnedEdit | DispatchFile, filename: string) {
+export function downloadJson(value: Copy | Receipt | ReturnedEdit | DispatchFile | RecoveryBundle, filename: string) {
   const body = JSON.stringify(value, null, 2)
   const url = URL.createObjectURL(new Blob([body], { type: 'application/json' }))
   const anchor = document.createElement('a')
@@ -305,4 +369,221 @@ export function downloadJson(value: Copy | Receipt | ReturnedEdit | DispatchFile
 
 export function downloadCopy(copy: Copy) {
   downloadJson(copy, `${copy.documentId}-${copy.revision}.json`)
+}
+
+// ────────────────────────────────────────────────────────
+// 冷档恢复：仅凭已交出的交付件与真实回执重建可独立查验的档案
+// ────────────────────────────────────────────────────────
+
+const recoverySizeLimit = 2 * 1024 * 1024
+
+function ensureRecoveries(docket: Docket): RecoveryRequest[] {
+  if (!docket.recoveries) docket.recoveries = []
+  return docket.recoveries
+}
+
+export function findRecovery(docket: Docket, requestId: string): RecoveryRequest {
+  const request = ensureRecoveries(docket).find(item => item.id === requestId)
+  if (!request) throw new Error('冷档恢复申请不存在，请重新选择')
+  return request
+}
+
+export function findRecoveryItem(request: RecoveryRequest, reference: string): RecoveryItem {
+  const item = request.items.find(entry => entry.reference === reference)
+  if (!item) throw new Error('恢复申请中没有这份文件')
+  return item
+}
+
+export function readRecoveryBundle(input: string): RecoveryBundle {
+  const raw = parseDocument(input, '冷档恢复申请', recoverySizeLimit)
+  const id = editionId(raw.id, '恢复申请号')
+  const documentId = editionId(raw.documentId, '合同编号')
+  const counterparty = text(raw.counterparty, '交付对象', 120)
+  if (!Array.isArray(raw.entries) || !raw.entries.length || raw.entries.length > 20) {
+    throw new Error('恢复申请需要包含 1 至 20 份文件')
+  }
+  const known = new Set<string>()
+  const entries: RecoveryBundleEntry[] = raw.entries.map((value: unknown, index: number) => {
+    const entry = record(value, `第 ${index + 1} 份文件`)
+    const copy = readCopy(JSON.stringify(entry.copy))
+    if (copy.documentId !== documentId) throw new Error(`第 ${index + 1} 份文件不属于同一合同`)
+    if (copy.counterparty !== counterparty) throw new Error(`第 ${index + 1} 份文件的交付对象不一致`)
+    if (known.has(copy.reference)) throw new Error(`文件编号重复：${copy.reference}`)
+    known.add(copy.reference)
+    if (entry.candidate !== true && entry.candidate !== false) {
+      throw new Error(`第 ${index + 1} 份文件需要标明是否为候选预览`)
+    }
+    return { copy, candidate: entry.candidate }
+  })
+  return { id, documentId, counterparty, entries }
+}
+
+export function buildRecoveryBundle(id: string, entries: RecoveryBundleEntry[]): RecoveryBundle {
+  if (!entries.length) throw new Error('请先载入恢复申请内的文件')
+  const first = entries[0].copy
+  return readRecoveryBundle(JSON.stringify({
+    id,
+    documentId: first.documentId,
+    counterparty: first.counterparty,
+    entries,
+  }))
+}
+
+export function openRecovery(docket: Docket, bundle: RecoveryBundle, date: string): RecoveryRequest {
+  const requests = ensureRecoveries(docket)
+  const existing = requests.find(request => request.id === bundle.id)
+  if (existing) return existing
+  for (const entry of bundle.entries) {
+    if (docket.deliveries.some(delivery => delivery.copy.reference === entry.copy.reference)) {
+      throw new Error(`${entry.copy.reference} 已有原签发或恢复档案，不能重复恢复`)
+    }
+    if (requests.some(request => request.items.some(item => item.reference === entry.copy.reference))) {
+      throw new Error(`${entry.copy.reference} 已在其他恢复申请中，不能重复恢复`)
+    }
+  }
+  const request: RecoveryRequest = {
+    id: bundle.id,
+    documentId: bundle.documentId,
+    counterparty: bundle.counterparty,
+    createdAt: timestamp(date),
+    items: bundle.entries.map(entry => ({
+      reference: entry.copy.reference,
+      copy: entry.copy,
+      candidate: entry.candidate,
+      state: entry.candidate ? '待补证' : '待核对',
+      receivedAt: null,
+      restoredAt: null,
+      archivedAt: null,
+      archiveId: null,
+      attempts: [],
+    })),
+  }
+  requests.push(request)
+  return request
+}
+
+export async function inspectRecoveryReceipt(input: string, item: RecoveryItem): Promise<RecoveryDecision> {
+  const raw = parseDocument(input, '收件回执', 16 * 1024)
+  if (raw.reference !== item.reference) throw new Error('该回执不属于选中的恢复文件')
+  const digest = await copyDigest(item.copy)
+  const acknowledgedAt = timestamp(raw.acknowledgedAt)
+  const matched = raw.copyDigest === digest && acknowledgedAt >= item.copy.issuedAt
+  return { reference: item.reference, copyDigest: digest, acknowledgedAt, matched }
+}
+
+export function submitRecoveryReceipt(
+  docket: Docket,
+  requestId: string,
+  reference: string,
+  decision: RecoveryDecision,
+  archivist: string,
+  date: string,
+): void {
+  const request = findRecovery(docket, requestId)
+  const item = findRecoveryItem(request, reference)
+  if (decision.reference !== reference) throw new Error('回执与选中的恢复文件不一致')
+  const keeper = text(archivist, '档案员', 48)
+  item.attempts.push({
+    reference,
+    copyDigest: decision.copyDigest,
+    acknowledgedAt: decision.acknowledgedAt,
+    matched: decision.matched,
+    decidedAt: timestamp(date),
+    archivist: keeper,
+  })
+  if (!decision.matched) {
+    if (item.state === '待核对') item.state = '不匹配'
+    return
+  }
+  if (item.state === '已恢复') throw new Error('该文件已经恢复，不能重复提交回执')
+  if (item.state === '待补证') throw new Error('请先用实际交付件替换候选预览，再核对回执')
+  item.state = '已恢复'
+  item.restoredAt = timestamp(date)
+  item.receivedAt = decision.acknowledgedAt
+}
+
+export function replaceRecoveryCopy(docket: Docket, requestId: string, reference: string, copy: Copy): void {
+  const request = findRecovery(docket, requestId)
+  const item = findRecoveryItem(request, reference)
+  if (!item.candidate || item.state !== '待补证') throw new Error('只有待补证的候选预览可以替换为实际交付件')
+  if (copy.reference !== reference) throw new Error('实际交付件与待补证文件编号不一致')
+  if (copy.documentId !== request.documentId || copy.counterparty !== request.counterparty) {
+    throw new Error('实际交付件不属于本恢复申请的合同或交付对象')
+  }
+  item.copy = copy
+  item.candidate = false
+  item.state = '待核对'
+}
+
+export function archiveRecoveryItem(
+  docket: Docket,
+  requestId: string,
+  reference: string,
+  archiveId: string,
+  date: string,
+): void {
+  const request = findRecovery(docket, requestId)
+  const item = findRecoveryItem(request, reference)
+  if (item.state !== '已恢复' || !item.receivedAt || !item.restoredAt) {
+    throw new Error('请先核对真实回执并完成恢复，再独立归档')
+  }
+  if (item.archivedAt) throw new Error('该恢复档案已经归档')
+  const id = editionId(archiveId, '冷档归档号')
+  if (docket.deliveries.some(delivery => delivery.recovery?.archiveId === id) ||
+      request.items.some(other => other.archiveId === id)) {
+    throw new Error('冷档归档号已经存在')
+  }
+  const matched = item.attempts.filter(attempt => attempt.matched)
+  const receipt: Receipt = {
+    reference,
+    copyDigest: matched[matched.length - 1].copyDigest,
+    acknowledgedAt: item.receivedAt,
+  }
+  const archivedAt = timestamp(date)
+  docket.deliveries.push({
+    copy: item.copy,
+    acknowledgedAt: item.receivedAt,
+    archivedAt,
+    receipt,
+    recovery: { requestId: request.id, archiveId: id, restoredAt: item.restoredAt },
+  })
+  docket.reviews.push({
+    packet: {
+      documentId: item.copy.documentId,
+      revision: item.copy.revision,
+      counterparty: item.copy.counterparty,
+      sections: item.copy.sections,
+    },
+    state: '已签发',
+    reason: `冷档恢复 ${request.id}`,
+  })
+  item.archivedAt = archivedAt
+  item.archiveId = id
+}
+
+export type AccessVerdict = { openable: boolean; reason: string }
+
+async function recoveryAccess(docket: Docket, copy: Copy): Promise<AccessVerdict | null> {
+  const digest = await copyDigest(copy)
+  for (const request of ensureRecoveries(docket)) {
+    const item = request.items.find(entry => entry.reference === copy.reference)
+    if (!item) continue
+    if (!item.archivedAt) {
+      return { openable: false, reason: '该文件仍在冷档恢复中，未完成可供独立查验的归档' }
+    }
+    if (digest !== await copyDigest(item.copy)) {
+      return { openable: false, reason: '该文件与档案的实际领取范围不一致' }
+    }
+    return { openable: true, reason: `冷档恢复档案 ${item.archiveId}` }
+  }
+  return null
+}
+
+export async function canOpenCopy(docket: Docket, copy: Copy): Promise<AccessVerdict> {
+  const recovery = await recoveryAccess(docket, copy)
+  if (recovery) return recovery
+  if (docket.deliveries.some(delivery => delivery.copy.reference === copy.reference)) {
+    return { openable: true, reason: '原签发记录' }
+  }
+  return { openable: false, reason: '没有对应的签发记录或冷档恢复档案' }
 }
